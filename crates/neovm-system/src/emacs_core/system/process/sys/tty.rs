@@ -86,6 +86,7 @@ unsafe fn configure_child_pty_tty_fd(fd: RawFd) -> std::io::Result<()> {
 /// # Safety
 /// Must only be called from a `pre_exec` context (post-fork, pre-exec), where
 /// running async-signal-safe syscalls on the child's fds is sound.
+#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
 pub(crate) unsafe fn establish_pty_controlling_terminal(
     tty: &std::ffi::CStr,
     merge_stderr: bool,
@@ -135,6 +136,51 @@ pub(crate) unsafe fn establish_pty_controlling_terminal(
         unsafe { libc::close(slave) };
     }
     Ok(())
+}
+
+/// Open the PTY slave at `tty` in the editor without making it the editor's
+/// controlling terminal, and give it GNU's `child_setup_tty` termios and the
+/// initial window size (`rows` x `cols`).  For a child that `posix_spawn`
+/// starts on the slave: it cannot run [`configure_child_pty_tty_fd`] itself.
+///
+/// The caller keeps the returned descriptor open until the child has opened
+/// the slave.  Darwin resets a slave's termios and window size when its first
+/// descriptor is opened after the last one closed, so a configuration made
+/// on a descriptor that closes before the child's open is lost there.
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+pub(crate) fn open_configured_pty_slave(
+    tty: &std::ffi::CStr,
+    rows: u16,
+    cols: u16,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    // SAFETY: `tty` is a valid NUL-terminated path.
+    let fd = unsafe {
+        libc::open(
+            tty.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `open` just returned `fd`, owned by nothing else.
+    let slave = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `slave` is an open PTY slave descriptor of this process.
+    unsafe { configure_child_pty_tty_fd(slave.as_raw_fd()) }?;
+    let winsize = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `TIOCSWINSZ` reads a `winsize` through a valid pointer.
+    #[allow(clippy::cast_lossless)]
+    if unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ as _, &winsize) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(slave)
 }
 
 /// The foreground process-group id of the terminal open on `fd` (`TIOCGPGRP`),

@@ -46,10 +46,12 @@ pub(crate) use process_attributes::{
 
 #[cfg(unix)]
 mod tty;
+#[cfg(all(unix, not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))))]
+pub(crate) use tty::establish_pty_controlling_terminal;
 #[cfg(unix)]
-pub(crate) use tty::{
-    establish_pty_controlling_terminal, fd_foreground_pgrp, tty_path_foreground_pgrp,
-};
+pub(crate) use tty::{fd_foreground_pgrp, tty_path_foreground_pgrp};
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+pub(crate) use tty::open_configured_pty_slave;
 
 #[cfg(unix)]
 mod fd;

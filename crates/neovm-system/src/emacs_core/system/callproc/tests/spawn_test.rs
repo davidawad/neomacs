@@ -658,23 +658,26 @@ fn child_unblocks_blocked_signals() {
 }
 
 /// A fresh pty pair and the slave's path.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
 fn open_pty() -> (
     std::os::fd::OwnedFd,
     std::os::fd::OwnedFd,
     std::path::PathBuf,
 ) {
     use std::ffi::{CStr, OsStr};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
 
     let (mut master, mut slave) = (-1, -1);
-    // SAFETY: valid out-pointers; the optional arguments are NULL.
+    // `openpty` writes the slave's name into a buffer the caller sizes;
+    // every libc's names fit in 128 bytes (glibc and XNU use far less).
+    let mut name = [0 as libc::c_char; 128];
+    // SAFETY: valid out-pointers; the termios and winsize arguments are NULL.
     let opened = unsafe {
         libc::openpty(
             &mut master,
             &mut slave,
-            std::ptr::null_mut(),
+            name.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
         )
@@ -682,11 +685,7 @@ fn open_pty() -> (
     assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());
     // SAFETY: `openpty` succeeded, so both descriptors are open and ours.
     let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-    let mut name = [0 as libc::c_char; 128];
-    // SAFETY: `name` is a writable buffer of the given length.
-    let named = unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) };
-    assert_eq!(named, 0, "ptsname_r");
-    // SAFETY: `ptsname_r` wrote a NUL-terminated name into `name`.
+    // SAFETY: `openpty` wrote a NUL-terminated name into `name`.
     let slave_path = std::path::Path::new(OsStr::from_bytes(
         unsafe { CStr::from_ptr(name.as_ptr()) }.to_bytes(),
     ))
@@ -697,7 +696,7 @@ fn open_pty() -> (
 /// A `:stderr` descriptor the editor holds as fd 0 (it runs with stdin
 /// closed) must still be the pty child's stderr, not be replaced by the slave
 /// opened onto fd 0.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
 #[test]
 fn a_pty_child_s_stderr_held_as_fd_0_stays_its_stderr() {
     use std::os::fd::AsRawFd;
@@ -726,14 +725,13 @@ fn a_pty_child_s_stderr_held_as_fd_0_stays_its_stderr() {
     assert_eq!(std::fs::read(&path).expect("read stderr file"), b"err\n");
 }
 
-/// The signals a pty child starts with default dispositions follow the path
-/// it took before posix_spawn: a child whose stderr is the slave resets
-/// what `portable_pty` reset (SIGHUP among them), while one with a separate
-/// stderr resets only GNU's four and inherits any other ignored signal,
-/// as GNU's `vfork` child and the old `setsid`-only fork did.
+/// A pty child resets the same signals whether or not its stderr is the
+/// slave: GNU's set, as the forking pty start's `isolate_child_command`
+/// does.  Any other signal the editor ignores stays ignored, as in GNU's
+/// `vfork` child.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
-fn a_pty_child_s_ignored_signals_depend_on_where_its_stderr_goes() {
+fn a_pty_child_resets_the_same_signals_wherever_its_stderr_goes() {
     let (_master, _slave, slave_path) = open_pty();
     // SAFETY: plain FFI on this test process's own dispositions.
     unsafe {
@@ -776,7 +774,39 @@ fn a_pty_child_s_ignored_signals_depend_on_where_its_stderr_goes() {
     assert_eq!(
         separate,
         bit(libc::SIGHUP),
-        "separate stderr: SIGHUP stays ignored"
+        "separate stderr: SIGHUP stays ignored, SIGINT is reset"
     );
-    assert_eq!(merged, 0, "stderr on the slave: nothing stays ignored");
+    assert_eq!(
+        merged,
+        bit(libc::SIGHUP),
+        "stderr on the slave: SIGHUP stays ignored, SIGINT is reset"
+    );
+}
+
+/// A pty child leads its own session with the slave as controlling terminal
+/// and as stdin and stdout: it can open `/dev/tty`, and its terminal's
+/// foreground process group is its own.
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+#[test]
+fn a_pty_child_has_the_slave_as_controlling_terminal() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    let (master, _slave, slave_path) = open_pty();
+    let status = sh("[ -t 0 ] && [ -t 1 ] && exec 3<>/dev/tty \
+                     && [ \"$(ps -o tpgid= -p $$ | tr -d ' ')\" = $$ ] && echo CTTY_OK")
+        .spawn_on_pty(&slave_path)
+        .expect("spawn on pty")
+        .wait()
+        .expect("wait");
+    // SAFETY: plain FFI on a descriptor this test owns.
+    unsafe {
+        let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
+    let mut output = Vec::new();
+    let _ = std::fs::File::from(master).read_to_end(&mut output);
+    let output = String::from_utf8_lossy(&output);
+    assert!(status.success(), "child failed: {status:?}, output {output:?}");
+    assert!(output.contains("CTTY_OK"), "output {output:?}");
 }

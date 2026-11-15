@@ -5462,35 +5462,59 @@ impl SystemProcessExt for ProcessManager {
                 }
             }
         }
-        // A pty child needs post-fork setup `posix_spawn` cannot express, so
-        // take the forking `Command` (GNU likewise falls back to `vfork` for
-        // pty children).  It already carries `isolate_child_command`'s
-        // `pre_exec` (`setsid`, GNU child-default signal dispositions, empty
-        // signal mask).  Chain a second `pre_exec` that opens the PTY slave by
-        // path, makes it the controlling terminal, and dup2s it onto fds 0/1
-        // (plus fd 2 when `merge_stderr` is true; otherwise leaving fd 2 on
-        // the separate stderr pipe).
-        let mut cmd = cmd
-            .into_forking_command()
-            .map_err(|error| error.to_string())?;
         let tty_cstr = match std::ffi::CString::new(tty_path.as_os_str().as_bytes()) {
             Ok(path) => path,
             Err(_) => return Err("PTY tty name contains an interior NUL".to_string()),
         };
         let merge_stderr = !separate_stderr;
-        // SAFETY: `pre_exec` runs in the forked child before exec; the closure
-        // calls only `sys::establish_pty_controlling_terminal`, which is itself
-        // restricted to async-signal-safe syscalls for exactly this context.
-        unsafe {
-            use std::os::unix::process::CommandExt;
-            cmd.pre_exec(move || {
-                sys::establish_pty_controlling_terminal(&tty_cstr, merge_stderr, rows, cols)
-            });
-        }
+        // glibc Linux and macOS start the child with `posix_spawn`, which does
+        // not copy the editor: the child opens the slave by name after
+        // `POSIX_SPAWN_SETSID`, which makes it the controlling terminal, and
+        // dups it onto fds 0/1 (and 2 when `merge_stderr`).  It cannot run
+        // GNU's `child_setup_tty` itself, so the editor configures the slave
+        // first and keeps that descriptor open until `posix_spawn` returns,
+        // when the child holds the slave (Darwin resets termios and window
+        // size on a first open after the last close).
+        #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+        let spawned: std::io::Result<SpawnedChild> = {
+            let _ = merge_stderr;
+            match sys::open_configured_pty_slave(&tty_cstr, rows, cols) {
+                Ok(configured) => {
+                    let spawned = cmd.spawn_on_pty(&tty_path);
+                    drop(configured);
+                    spawned
+                }
+                Err(error) => Err(error),
+            }
+        };
+        // Elsewhere a pty child needs post-fork setup `posix_spawn` cannot
+        // express there, so take the forking `Command` (GNU likewise falls
+        // back to `vfork` for pty children).  It already carries
+        // `isolate_child_command`'s `pre_exec` (`setsid`, GNU child-default
+        // signal dispositions, empty signal mask).  Chain a second `pre_exec`
+        // that opens the PTY slave by path, makes it the controlling
+        // terminal, and dup2s it onto fds 0/1 (plus fd 2 when `merge_stderr`
+        // is true; otherwise leaving fd 2 on the separate stderr pipe).
+        #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+        let spawned: std::io::Result<SpawnedChild> = {
+            let mut cmd = cmd
+                .into_forking_command()
+                .map_err(|error| error.to_string())?;
+            // SAFETY: `pre_exec` runs in the forked child before exec; the
+            // closure calls only `sys::establish_pty_controlling_terminal`,
+            // which is itself restricted to async-signal-safe syscalls for
+            // exactly this context.
+            unsafe {
+                use std::os::unix::process::CommandExt;
+                cmd.pre_exec(move || {
+                    sys::establish_pty_controlling_terminal(&tty_cstr, merge_stderr, rows, cols)
+                });
+            }
+            cmd.spawn().map(SpawnedChild::from_std)
+        };
 
-        match cmd.spawn() {
+        match spawned {
             Ok(child) => {
-                let child = SpawnedChild::from_std(child);
                 if separate_stderr {
                     stderr_transfer.commit();
                 }

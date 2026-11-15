@@ -26,9 +26,16 @@
 //! The platform split is resolved ONCE here.  glibc Linux and macOS take the
 //! `posix_spawn` engine (GNU's `USABLE_POSIX_SPAWN` holds on both); every
 //! other platform keeps `std::process::Command` with the same session
-//! isolation applied by [`super::isolate_child_command`].  Pseudoterminal
-//! children need post-fork setup `posix_spawn` cannot express, so they take
-//! [`ChildCommand::into_forking_command`] -- GNU's `vfork` fallback.
+//! isolation applied by [`super::isolate_child_command`].
+//!
+//! GNU takes `vfork` (`fork` on Darwin) for pseudoterminal children, but on
+//! glibc Linux and macOS `posix_spawn` expresses that setup too: after
+//! `POSIX_SPAWN_SETSID` the child opens the pty slave by name without
+//! `O_NOCTTY`, and a session leader without a controlling terminal acquires
+//! the terminal it opens (Linux and XNU `open(2)`) -- GNU's own reopen of
+//! `pty_name` in the child.  So those platforms start pty children with
+//! [`ChildCommand::spawn_on_pty`]; elsewhere they take
+//! [`ChildCommand::into_forking_command`].
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -257,7 +264,7 @@ impl ChildCommand {
     /// its own session with the slave as controlling terminal, stdin and
     /// stdout, and as stderr unless [`Self::stderr`] named another
     /// descriptor (GNU `emacs_spawn` with `pty_name`, src/callproc.c).
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
     pub(crate) fn spawn_on_pty(&mut self, slave: &Path) -> io::Result<SpawnedChild> {
         debug_assert!(
             self.stdin.is_none() && self.stdout.is_none(),
@@ -1019,22 +1026,6 @@ mod posix {
         /// the signals the editor ignores.
         const GNU_DEFAULT_SIGNALS: &[libc::c_int] = super::super::super::CHILD_DEFAULT_SIGNALS;
 
-        /// A pty child whose stderr is the slave too: GNU's, plus SIGCHLD,
-        /// SIGHUP, SIGTERM and SIGALRM, which `portable_pty`'s spawn (this
-        /// child's path off glibc Linux) also resets.  A pty child with a
-        /// separate stderr keeps [`GNU_DEFAULT_SIGNALS`], as GNU's `vfork`
-        /// child does; it never went through `portable_pty`.
-        const PTY_DEFAULT_SIGNALS: &[libc::c_int] = &[
-            libc::SIGINT,
-            libc::SIGQUIT,
-            libc::SIGPIPE,
-            libc::SIGPROF,
-            libc::SIGCHLD,
-            libc::SIGHUP,
-            libc::SIGTERM,
-            libc::SIGALRM,
-        ];
-
         /// Owner of a `posix_spawnattr_t` carrying GNU's attribute set.
         struct Attributes(libc::posix_spawnattr_t);
 
@@ -1217,20 +1208,22 @@ mod posix {
                 StdinStdout::PtySlave(slave) => {
                     // No `O_NOCTTY`: the child has just become a session
                     // leader, so this open makes the slave its controlling
-                    // terminal.  glibc runs the file actions after `setsid`.
+                    // terminal.  glibc and XNU run the file actions after `setsid`.
                     stderr.move_above_stdio()?;
                     actions.open(libc::STDIN_FILENO, &slave, libc::O_RDWR)?;
                     let tty = SlotAction::Dup(libc::STDIN_FILENO);
                     actions.apply(libc::STDOUT_FILENO, &tty)?;
-                    let (stderr_action, default_signals) = match &stderr.action {
-                        SlotAction::Inherit => (&tty, PTY_DEFAULT_SIGNALS),
-                        other => (other, GNU_DEFAULT_SIGNALS),
+                    // Every pty child resets the same signals as a pipe child,
+                    // as the forking pty start's `isolate_child_command` does.
+                    let stderr_action = match &stderr.action {
+                        SlotAction::Inherit => &tty,
+                        other => other,
                     };
                     actions.apply(libc::STDERR_FILENO, stderr_action)?;
                     (
                         slot(ChildStdio::Inherit, true)?,
                         slot(ChildStdio::Inherit, false)?,
-                        Attributes::gnu(default_signals)?,
+                        Attributes::gnu(GNU_DEFAULT_SIGNALS)?,
                         Some(slave),
                     )
                 }
