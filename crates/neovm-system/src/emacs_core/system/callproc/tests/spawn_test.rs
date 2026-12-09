@@ -678,8 +678,10 @@ fn open_pty() -> (
             &mut master,
             &mut slave,
             name.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
+            // `*mut` on Apple targets, `*const` on glibc: a null `*mut`
+            // coerces to either.
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
     };
     assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());
