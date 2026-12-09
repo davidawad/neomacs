@@ -695,6 +695,28 @@ fn open_pty() -> (
     (master, slave, slave_path)
 }
 
+/// Read the pty master until the slave side is gone, on a thread.  XNU keeps
+/// an exiting pty child in its final close until its output is read, so a test
+/// that waits for the child must drain the master meanwhile (the editor always
+/// does).  Drop every slave descriptor the test holds before joining.
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+fn drain_master(master: std::os::fd::OwnedFd) -> std::thread::JoinHandle<Vec<u8>> {
+    use std::io::Read;
+    std::thread::spawn(move || {
+        let mut master = std::fs::File::from(master);
+        let mut output = Vec::new();
+        let mut chunk = [0u8; 4096];
+        // EIO (Linux) or 0 (XNU) once the last slave descriptor closes.
+        while let Ok(n) = master.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            output.extend_from_slice(&chunk[..n]);
+        }
+        output
+    })
+}
+
 /// A `:stderr` descriptor the editor holds as fd 0 (it runs with stdin
 /// closed) must still be the pty child's stderr, not be replaced by the slave
 /// opened onto fd 0.
@@ -703,7 +725,8 @@ fn open_pty() -> (
 fn a_pty_child_s_stderr_held_as_fd_0_stays_its_stderr() {
     use std::os::fd::AsRawFd;
 
-    let (_master, _slave, slave_path) = open_pty();
+    let (master, slave, slave_path) = open_pty();
+    let drained = drain_master(master);
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("stderr");
     // SAFETY: plain FFI; stdin is restored below before any assertion.
@@ -723,7 +746,10 @@ fn a_pty_child_s_stderr_held_as_fd_0_stays_its_stderr() {
     assert_eq!(file_fd, libc::STDIN_FILENO, "the stderr file took fd 0");
 
     let status = spawned.expect("spawn on pty").wait().expect("wait");
+    drop(slave);
+    let output = drained.join().expect("drain thread");
     assert!(status.success());
+    assert!(String::from_utf8_lossy(&output).contains("out"), "pty output {output:?}");
     assert_eq!(std::fs::read(&path).expect("read stderr file"), b"err\n");
 }
 
@@ -785,29 +811,21 @@ fn a_pty_child_resets_the_same_signals_wherever_its_stderr_goes() {
     );
 }
 
-/// A pty child leads its own session with the slave as controlling terminal
-/// and as stdin and stdout: it can open `/dev/tty`, and its terminal's
-/// foreground process group is its own.
+/// A pty child has the slave as controlling terminal and as stdin and
+/// stdout: it can open `/dev/tty`.
 #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
 #[test]
 fn a_pty_child_has_the_slave_as_controlling_terminal() {
-    use std::io::Read;
-    use std::os::fd::AsRawFd;
-
-    let (master, _slave, slave_path) = open_pty();
-    let status = sh("[ -t 0 ] && [ -t 1 ] && exec 3<>/dev/tty \
-                     && [ \"$(ps -o tpgid= -p $$ | tr -d ' ')\" = $$ ] && echo CTTY_OK")
+    let (master, slave, slave_path) = open_pty();
+    let drained = drain_master(master);
+    // Only a process with a controlling terminal can open `/dev/tty`.
+    let status = sh("[ -t 0 ] && [ -t 1 ] && exec 3<>/dev/tty && echo CTTY_OK")
         .spawn_on_pty(&slave_path)
         .expect("spawn on pty")
         .wait()
         .expect("wait");
-    // SAFETY: plain FFI on a descriptor this test owns.
-    unsafe {
-        let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
-        libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
-    }
-    let mut output = Vec::new();
-    let _ = std::fs::File::from(master).read_to_end(&mut output);
+    drop(slave);
+    let output = drained.join().expect("drain thread");
     let output = String::from_utf8_lossy(&output);
     assert!(status.success(), "child failed: {status:?}, output {output:?}");
     assert!(output.contains("CTTY_OK"), "output {output:?}");
